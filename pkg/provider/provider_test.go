@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -80,19 +81,26 @@ func TestResolveEmptyProviderFallsBackToBuiltin(t *testing.T) {
 }
 
 func TestResolveFallsBackToBuiltinWhenNoProviderDir(t *testing.T) {
-	requirePOSIX(t)
-	if _, err := os.Stat("/usr/local/lib/summon"); err == nil {
-		t.Skip("default provider dir exists on this machine")
-	}
 	t.Setenv("SUMMON_PROVIDER", "")
 	t.Setenv("SUMMON_PROVIDER_PATH", "")
+	// Windows looks for %ProgramW6432%\Cyberark Conjur\Summon\Providers; an
+	// empty temp dir guarantees it is absent. Harmless on other platforms.
+	t.Setenv("ProgramW6432", t.TempDir())
 	t.Setenv("CONJUR_APPLIANCE_URL", "")
 	t.Setenv("CONJUR_ACCOUNT", "")
+
+	// Precondition: no provider directory anywhere. POSIX has a fixed
+	// /usr/local/lib/summon that cannot be redirected, so skip if present.
+	if _, err := GetDefaultPath(); !errors.Is(err, ErrNoProviderDir) {
+		t.Skipf("a default provider directory exists on this machine (GetDefaultPath err: %v)", err)
+	}
+
 	_, err := Resolve("")
 	// The error must come from the built-in Conjur provider's configuration,
 	// not from the missing provider directory.
-	assert.Error(t, err)
-	assert.NotContains(t, err.Error(), "no provider directory found")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNoProviderDir)
+	assert.NotContains(t, err.Error(), "SUMMON_PROVIDER_PATH")
 }
 
 func TestProviderResolutionOfAbsPath(t *testing.T) {
