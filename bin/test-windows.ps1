@@ -33,6 +33,22 @@ Log 'go test TestWindows'
 go test -v -count=1 ./pkg/summon -run 'TestWindows'
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Log 'go test ./...'
-go test -count=1 ./...
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+# -v so skipped tests are visible: a skip counts as "ok" in the package summary,
+# so without it a test that never ran on Windows looks the same as one that passed.
+# The full log goes to a file; only package results and failures reach the console.
+$testLog = Join-Path (Get-Location) 'go-test-all.log'
+go test -v -count=1 ./... | Tee-Object -FilePath $testLog | ForEach-Object { if ($_ -match '^(ok|FAIL|panic|---\s+FAIL|\?)') { $_ } }
+$testExit = $LASTEXITCODE
+
+$skips = @(Select-String -Path $testLog -Pattern '^\s*--- SKIP: ' -Context 0, 1)
+Log ("skipped tests: {0}" -f $skips.Count)
+foreach ($s in $skips) {
+  Write-Output ("  " + $s.Line.Trim())
+  foreach ($c in $s.Context.PostContext) { Write-Output ("    " + $c.Trim()) }
+}
+if ($testExit -ne 0) {
+  Log 'go test failed; full output follows'
+  Get-Content $testLog
+  exit $testExit
+}
 Log 'done'
