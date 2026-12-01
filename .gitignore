@@ -56,3 +56,6 @@ Temporary Items
 *.prof
 
 /VERSION
+
+# Windows test script output
+go-test-all.log
