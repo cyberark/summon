@@ -104,8 +104,7 @@ func TestResolveFallsBackToBuiltinWhenNoProviderDir(t *testing.T) {
 }
 
 func TestProviderResolutionOfAbsPath(t *testing.T) {
-	requirePOSIX(t)
-	expected := "/bin/bash"
+	expected := useFakeProvider(t, fakeProviderEcho)
 	provider, err := Resolve(expected)
 
 	assert.Nil(t, err)
@@ -145,8 +144,7 @@ func TestProviderResolutionOfRelPath(t *testing.T) {
 }
 
 func TestProviderResolutionViaEnvVarOfAbsPath(t *testing.T) {
-	requirePOSIX(t)
-	expected := "/bin/bash"
+	expected := useFakeProvider(t, fakeProviderEcho)
 	os.Setenv("SUMMON_PROVIDER", expected)
 	defer os.Unsetenv("SUMMON_PROVIDER")
 
@@ -236,12 +234,12 @@ func TestProviderResolutionViaDefaultPathWithMultipleProviders(t *testing.T) {
 
 func TestResolve(t *testing.T) {
 	t.Run("returns ExternalProvider instance for an external provider path", func(t *testing.T) {
-		requirePOSIX(t)
-		// Use /bin/ls as a stand-in for any executable external provider.
-		provider, err := Resolve("/bin/ls")
+		// Use the test binary as a stand-in for any executable external provider.
+		exe := useFakeProvider(t, fakeProviderEcho)
+		provider, err := Resolve(exe)
 		assert.NoError(t, err)
 		assert.NotNil(t, provider)
-		assert.Equal(t, "/bin/ls", provider.Path())
+		assert.Equal(t, exe, provider.Path())
 	})
 
 	t.Run("returns error for builtin when Conjur is not fully configured", func(t *testing.T) {
@@ -274,42 +272,43 @@ func TestResolve(t *testing.T) {
 }
 
 func TestProviderCall(t *testing.T) {
-	requirePOSIX(t)
+	provider := useFakeProvider(t, fakeProviderEcho)
 	arg := "provider.go"
-	out, err := Call(context.Background(), "ls", arg)
+	out, err := Call(context.Background(), provider, arg)
 
 	assert.Nil(t, err)
 	if err != nil {
 		return
 	}
 
-	assert.Equal(t, out, arg)
+	assert.Equal(t, arg, out)
 }
 
 func TestProviderCallWithExecutionError(t *testing.T) {
-	requirePOSIX(t)
-	err := os.Setenv("LC_ALL", "C")
-	assert.Nil(t, err)
+	provider := useFakeProvider(t, fakeProviderFail)
 
-	out, err := Call(context.Background(), "ls", "README.notafile")
+	out, err := Call(context.Background(), provider, "README.notafile")
 
 	assert.Empty(t, out)
-	assert.NotNil(t, err)
-	assert.Contains(t, err.Error(), "No such file or directory")
+	require.Error(t, err)
+	// The provider's stderr is carried in the error.
+	assert.Contains(t, err.Error(), "fake provider failure")
+	var callErr *CallError
+	require.ErrorAs(t, err, &callErr)
+	assert.Equal(t, "fake provider failure", callErr.Stderr)
 }
 
 func TestProviderCallWithBadPath(t *testing.T) {
-	requirePOSIX(t)
-	err := os.Setenv("LC_ALL", "C")
-	assert.Nil(t, err)
-	if err != nil {
-		return
-	}
+	// A file that exists but cannot be executed: no execute bit on Unix, not a
+	// valid executable image on Windows. The error wording differs per OS, so
+	// only assert that Call fails and returns no output.
+	bad := filepath.Join(t.TempDir(), "not-a-provider")
+	require.NoError(t, os.WriteFile(bad, []byte("not an executable"), 0o600))
 
-	out, err := Call(context.Background(), "/etc/passwd", "foo")
+	out, err := Call(context.Background(), bad, "foo")
 
 	assert.Empty(t, out)
-	assert.Contains(t, err.Error(), "permission denied")
+	assert.Error(t, err)
 }
 
 func TestGetAllProviders(t *testing.T) {
@@ -378,7 +377,6 @@ func TestGetAllProvidersWithBadPath(t *testing.T) {
 }
 
 func TestCallInteractiveMode(t *testing.T) {
-	requirePOSIX(t)
 	t.Run("provider command fails to execute", func(t *testing.T) {
 		provider := "/non/existent/command"
 		secrets := secretsyml.SecretsMap{
@@ -397,8 +395,7 @@ func TestCallInteractiveMode(t *testing.T) {
 	})
 
 	t.Run("provider command executes successfully", func(t *testing.T) {
-		provider, err := createMockProvider()
-		assert.NoError(t, err)
+		provider := useFakeProvider(t, fakeProviderInteractive)
 		secrets := secretsyml.SecretsMap{
 			"key1": secretsyml.SecretSpec{Path: "provider.go"},
 		}
@@ -420,9 +417,7 @@ func TestCallInteractiveMode(t *testing.T) {
 	})
 
 	t.Run("provider command executes successfully with multiple secrets", func(t *testing.T) {
-		provider, err := createMockProvider()
-		assert.NoError(t, err)
-		defer os.Remove(provider)
+		provider := useFakeProvider(t, fakeProviderInteractive)
 		secrets := secretsyml.SecretsMap{
 			"key1": secretsyml.SecretSpec{Path: "provider.go"},
 			"key2": secretsyml.SecretSpec{Path: "provider2.go"},
@@ -453,9 +448,7 @@ func TestCallInteractiveMode(t *testing.T) {
 	})
 
 	t.Run("provider command executes successfully with large number of secrets", func(t *testing.T) {
-		provider, err := createMockProvider()
-		assert.NoError(t, err)
-		defer os.Remove(provider)
+		provider := useFakeProvider(t, fakeProviderInteractive)
 
 		numResults := 500
 		secrets := make(secretsyml.SecretsMap, numResults)
@@ -489,35 +482,6 @@ func TestCallInteractiveMode(t *testing.T) {
 			assert.Equal(t, expectedValue, results[key], "Mismatch for key %s", key)
 		}
 	})
-}
-
-// Mocks the behaviour of a summon provider. The provider reads a list of secrets from stdin
-// and outputs the base64 encoded values to the stdout
-func createMockProvider() (string, error) {
-	// Create a temporary file to act as the mock provider
-	tmpfile, err := os.CreateTemp("", "mockprovider")
-	if err != nil {
-		return "", err
-	}
-
-	// Write a script to the temporary file that outputs multiple base64 encoded strings
-	script := `#!/bin/bash
-    while read -r line; do
-        echo $(echo -n $line | base64 -w 0)
-    done`
-	if _, err := tmpfile.Write([]byte(script)); err != nil {
-		return "", err
-	}
-	if err := tmpfile.Close(); err != nil {
-		return "", err
-	}
-
-	// Make the file executable
-	if err := os.Chmod(tmpfile.Name(), 0755); err != nil {
-		return "", err
-	}
-
-	return tmpfile.Name(), nil
 }
 
 func generateRandomString(n int) string {
@@ -576,34 +540,28 @@ func TestProviderTimeoutResolution(t *testing.T) {
 }
 
 func TestCallTimeout(t *testing.T) {
-	requirePOSIX(t)
 	t.Setenv(providerTimeoutEnvVar, "200ms")
-	provider, err := createSleepingProvider(2 * time.Second)
-	assert.NoError(t, err)
-	defer os.Remove(provider)
+	provider := useFakeProvider(t, fakeProviderSleep)
 
 	out, err := Call(context.Background(), provider, "ignored")
 	assert.Empty(t, out)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "timed out after")
-	assert.Contains(t, err.Error(), provider)
+	assert.Contains(t, err.Error(), fmt.Sprintf("%q", provider)) // the error quotes the path
 	assert.NotContains(t, err.Error(), "secret")
 }
 
 func TestCallCompletesWithinTimeout(t *testing.T) {
-	requirePOSIX(t)
 	t.Setenv(providerTimeoutEnvVar, "5s")
-	out, err := Call(context.Background(), "ls", "provider.go")
+	provider := useFakeProvider(t, fakeProviderEcho)
+	out, err := Call(context.Background(), provider, "provider.go")
 	assert.NoError(t, err)
 	assert.Equal(t, "provider.go", out)
 }
 
 func TestCallInteractiveModeTimeout(t *testing.T) {
-	requirePOSIX(t)
 	t.Setenv(providerTimeoutEnvVar, "200ms")
-	provider, err := createSleepingProvider(2 * time.Second)
-	assert.NoError(t, err)
-	defer os.Remove(provider)
+	provider := useFakeProvider(t, fakeProviderSleep)
 
 	secrets := secretsyml.SecretsMap{
 		"key1": secretsyml.SecretSpec{Path: "some/secret"},
@@ -615,7 +573,7 @@ func TestCallInteractiveModeTimeout(t *testing.T) {
 	case err := <-errorsCh:
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "timed out after")
-		assert.Contains(t, err.Error(), provider)
+		assert.Contains(t, err.Error(), fmt.Sprintf("%q", provider))
 		assert.NotContains(t, strings.ToLower(err.Error()), "some/secret")
 	case <-time.After(3 * time.Second):
 		t.Fatal("expected timeout error")
@@ -623,24 +581,12 @@ func TestCallInteractiveModeTimeout(t *testing.T) {
 }
 
 func TestCallInteractiveModeTimeoutAfterPartialOutput(t *testing.T) {
-	requirePOSIX(t)
-	t.Setenv(providerTimeoutEnvVar, "200ms")
+	// Long enough for the provider to start and emit its first line before the
+	// session deadline, even on a slow Windows agent.
+	t.Setenv(providerTimeoutEnvVar, "1s")
 
-	tmpfile, err := os.CreateTemp("", "partialsleepprovider")
-	assert.NoError(t, err)
-	provider := tmpfile.Name()
-	defer os.Remove(provider)
-
-	// Emit one secret value, then hang so the session deadline expires mid-stream.
-	script := `#!/bin/bash
-read -r line
-echo $(echo -n "$line" | base64 -w 0)
-exec sleep 30
-`
-	_, err = tmpfile.Write([]byte(script))
-	assert.NoError(t, err)
-	assert.NoError(t, tmpfile.Close())
-	assert.NoError(t, os.Chmod(provider, 0755))
+	// Emits one secret value, then hangs so the session deadline expires mid-stream.
+	provider := useFakeProvider(t, fakeProviderPartial)
 
 	secrets := secretsyml.SecretsMap{
 		"key1": secretsyml.SecretSpec{Path: "first/secret"},
@@ -651,7 +597,7 @@ exec sleep 30
 
 	// Drain partial results so the reader is not stuck on an unbuffered send
 	// while we wait for the session deadline.
-	deadline := time.After(3 * time.Second)
+	deadline := time.After(5 * time.Second)
 	for {
 		select {
 		case _, ok := <-resultsCh:
@@ -661,7 +607,7 @@ exec sleep 30
 		case err := <-errorsCh:
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), "timed out after")
-			assert.Contains(t, err.Error(), provider)
+			assert.Contains(t, err.Error(), fmt.Sprintf("%q", provider))
 			return
 		case <-deadline:
 			t.Fatal("expected timeout error after partial provider output")
@@ -670,12 +616,9 @@ exec sleep 30
 }
 
 func TestCallInteractiveModeLegacyTimeoutEnv(t *testing.T) {
-	requirePOSIX(t)
 	t.Setenv(providerTimeoutEnvVar, "")
 	t.Setenv(legacyInteractiveTimeoutEnvVar, "1") // 1 second
-	provider, err := createSleepingProvider(5 * time.Second)
-	assert.NoError(t, err)
-	defer os.Remove(provider)
+	provider := useFakeProvider(t, fakeProviderSleep)
 
 	secrets := secretsyml.SecretsMap{
 		"key1": secretsyml.SecretSpec{Path: "path"},
@@ -692,20 +635,17 @@ func TestCallInteractiveModeLegacyTimeoutEnv(t *testing.T) {
 }
 
 func TestCall_WallClockEnforcedWithForkingProvider(t *testing.T) {
-	requirePOSIX(t)
 	// Verify that SUMMON_PROVIDER_TIMEOUT bounds wall-clock time even when the
 	// provider forks a grandchild that keeps the stdout pipe open.
 	// Without Setpgid + WaitDelay, exec.CommandContext sends SIGKILL only to
 	// the direct child; the grandchild holds the pipe and cmd.Wait blocks.
 	t.Setenv(providerTimeoutEnvVar, "500ms")
 
-	providerDir := t.TempDir()
-	providerPath := filepath.Join(providerDir, "forking-provider")
 	// The provider forks a long-running grandchild then exits without writing.
-	// The grandchild inherits the stdout pipe reference; without process-group
-	// kill, the pipe would stay open and Call would hang past the deadline.
-	script := "#!/bin/bash\nsleep 60 &\n"
-	require.NoError(t, os.WriteFile(providerPath, []byte(script), 0o755))
+	// The grandchild inherits the stdout pipe reference; without WaitDelay (and,
+	// on Unix, the process-group kill) the pipe would stay open and Call would
+	// hang past the deadline.
+	providerPath := useForkingFakeProvider(t)
 
 	start := time.Now()
 	_, err := Call(context.Background(), providerPath, "any-secret")
@@ -720,7 +660,6 @@ func TestCall_WallClockEnforcedWithForkingProvider(t *testing.T) {
 }
 
 func TestCallInteractiveMode_WallClockEnforcedWithForkingProvider(t *testing.T) {
-	requirePOSIX(t)
 	// Verify that SUMMON_PROVIDER_TIMEOUT bounds wall-clock time in interactive
 	// mode even when the provider forks a grandchild that keeps the stdout pipe
 	// open after the direct child exits.
@@ -729,13 +668,10 @@ func TestCallInteractiveMode_WallClockEnforcedWithForkingProvider(t *testing.T) 
 	// goroutine blocks indefinitely, preventing cleanup from ever being reached.
 	t.Setenv(providerTimeoutEnvVar, "500ms")
 
-	providerDir := t.TempDir()
-	providerPath := filepath.Join(providerDir, "forking-provider")
 	// Provider forks a long-running grandchild then exits without writing to
 	// stdout. The grandchild inherits the stdout write-end; without WaitDelay
 	// the reader goroutine blocks for the full grandchild lifetime.
-	script := "#!/bin/bash\nsleep 60 &\n"
-	require.NoError(t, os.WriteFile(providerPath, []byte(script), 0o755))
+	providerPath := useForkingFakeProvider(t)
 
 	secrets := secretsyml.SecretsMap{
 		"ANY": {Tags: []secretsyml.YamlTag{secretsyml.Var}, Path: "some/secret"},
@@ -753,28 +689,6 @@ func TestCallInteractiveMode_WallClockEnforcedWithForkingProvider(t *testing.T) 
 
 	assert.Less(t, elapsed, 5*time.Second,
 		"CallInteractiveMode should not block indefinitely when a grandchild holds the pipe")
-}
-
-func createSleepingProvider(d time.Duration) (string, error) {
-	tmpfile, err := os.CreateTemp("", "sleepprovider")
-	if err != nil {
-		return "", err
-	}
-	secs := int(d.Seconds())
-	if secs < 1 {
-		secs = 1
-	}
-	script := fmt.Sprintf("#!/bin/bash\nexec sleep %d\n", secs)
-	if _, err := tmpfile.Write([]byte(script)); err != nil {
-		return "", err
-	}
-	if err := tmpfile.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Chmod(tmpfile.Name(), 0755); err != nil {
-		return "", err
-	}
-	return tmpfile.Name(), nil
 }
 
 func TestIsBuiltinTarget(t *testing.T) {
@@ -868,15 +782,6 @@ func isolateHome(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 }
 
-// requirePOSIX skips a test that shells out to POSIX tools or scripts (bash,
-// ls, base64, /bin, /etc) that do not exist on Windows.
-func requirePOSIX(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("requires POSIX shell and utilities (bash, ls, /bin, /etc), unavailable on Windows")
-	}
-}
-
 func TestWindowsProgramFilesDir(t *testing.T) {
 	assert.Equal(t, `D:\Programs`, windowsProgramFilesDir(`D:\Programs`))
 	// The fallback must be drive-absolute: filepath.Join("C:", "Program Files")
@@ -885,20 +790,13 @@ func TestWindowsProgramFilesDir(t *testing.T) {
 }
 
 func TestCallInteractiveModeNoGoroutineLeak(t *testing.T) {
-	requirePOSIX(t)
-	f, err := os.CreateTemp("", "noisyprovider")
-	require.NoError(t, err)
-	defer os.Remove(f.Name())
-	_, err = f.WriteString("#!/bin/bash\nfor i in 1 2 3 4 5; do echo \"err $i\" >&2; done\nexit 1\n")
-	require.NoError(t, err)
-	require.NoError(t, f.Close())
-	require.NoError(t, os.Chmod(f.Name(), 0755))
+	provider := useFakeProvider(t, fakeProviderNoisyFail)
 
 	secrets := secretsyml.SecretsMap{"key1": secretsyml.SecretSpec{Path: "some/secret"}}
 	baseline := runtime.NumGoroutine()
 
 	for i := 0; i < 10; i++ {
-		_, errorsCh, cleanup := CallInteractiveMode(context.Background(), f.Name(), secrets)
+		_, errorsCh, cleanup := CallInteractiveMode(context.Background(), provider, secrets)
 		select {
 		case err := <-errorsCh: // like the fetcher: take one error, then clean up
 			require.Error(t, err)
@@ -920,7 +818,6 @@ func TestCallInteractiveModeNoGoroutineLeak(t *testing.T) {
 // that wraps "provider binary not found" when the binary does not exist.
 // This documents the exec.LookPath gate added for Snyk CWE-78.
 func TestCall_MissingBinaryRejectsViaLookPath(t *testing.T) {
-	requirePOSIX(t)
 	_, err := Call(context.Background(), "/non/existent/provider", "somevar")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "provider binary not found")
@@ -930,7 +827,6 @@ func TestCall_MissingBinaryRejectsViaLookPath(t *testing.T) {
 // CallInteractiveMode returns an error that wraps "provider binary not found"
 // when the binary does not exist.
 func TestCallInteractiveMode_MissingBinaryRejectsViaLookPath(t *testing.T) {
-	requirePOSIX(t)
 	secrets := secretsyml.SecretsMap{
 		"KEY": {Path: "some/var"},
 	}
