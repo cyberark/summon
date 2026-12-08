@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [0.14.1] - 2026-12-01
 
 ### Security
-- Upgraded Go dependencies
+- Upgraded Go to 1.27.4.
+- Upgraded Go dependencies, including `conjur-api-go` to v0.23.0.
 
 ## [0.14.0] - 2026-10-08
 
